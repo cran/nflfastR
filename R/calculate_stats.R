@@ -41,18 +41,21 @@
 #' dplyr::glimpse(stats)
 #' })
 #' }
-calculate_stats <- function(seasons = nflreadr::most_recent_season(),
-                            summary_level = c("season", "week"),
-                            stat_type = c("player", "team"),
-                            season_type = c("REG", "POST", "REG+POST"),
-                            pbp = NULL){
-
+calculate_stats <- function(
+  seasons = nflreadr::most_recent_season(),
+  summary_level = c("season", "week"),
+  stat_type = c("player", "team"),
+  season_type = c("REG", "POST", "REG+POST"),
+  pbp = NULL
+) {
   summary_level <- rlang::arg_match(summary_level)
   stat_type <- rlang::arg_match(stat_type)
   season_type <- rlang::arg_match(season_type)
   custom_pbp <- !is.null(pbp)
 
-  if (!custom_pbp) pbp <- nflreadr::load_pbp(seasons = seasons)
+  if (!custom_pbp) {
+    pbp <- nflreadr::load_pbp(seasons = seasons)
+  }
 
   # make sure (custom) pbp includes all required variables.
   # stats_validate_pbp will return all unique seasons in pbp.
@@ -65,7 +68,7 @@ calculate_stats <- function(seasons = nflreadr::most_recent_season(),
 
   if (season_type %in% c("REG", "POST") && summary_level == "season") {
     pbp <- dplyr::filter(pbp, .data$season_type == .env$season_type)
-    if (nrow(pbp) == 0){
+    if (nrow(pbp) == 0) {
       cli::cli_alert_warning(
         "Filtering {.val {seasons}} data to {.arg season_type} == \\
         {.val {season_type}} resulted in 0 rows. Returning empty tibble."
@@ -98,7 +101,11 @@ calculate_stats <- function(seasons = nflreadr::most_recent_season(),
   gwfg_attempts_from_pbp <- pbp |>
     dplyr::mutate(
       # final_posteam_score = data.table::fifelse(.data$posteam_type == "home", .data$home_score, .data$away_score),
-      final_defteam_score = data.table::fifelse(.data$posteam_type == "home", .data$away_score, .data$home_score),
+      final_defteam_score = data.table::fifelse(
+        .data$posteam_type == "home",
+        .data$away_score,
+        .data$home_score
+      ),
       identifier = paste(.data$game_id, .data$play_id, sep = "_")
     ) |>
     dplyr::group_by(.data$game_id, .data$posteam) |>
@@ -127,6 +134,7 @@ calculate_stats <- function(seasons = nflreadr::most_recent_season(),
   # load_playstats defined below
   # more_stats = all stat IDs of one player in a single play
   # team_stats = all stat IDs of one team in a single play
+  # all_stats = all stat IDs of a play, regardless of team (we need this for punting)
   # we need those to identify things like fumbles depending on playtype or
   # first downs depending on playtype
   playstats <- load_playstats(seasons = seasons_in_pbp) |>
@@ -136,46 +144,68 @@ calculate_stats <- function(seasons = nflreadr::most_recent_season(),
     dplyr::rename("player_id" = "gsis_player_id", "team" = "team_abbr") |>
     dplyr::group_by(.data$season, .data$week, .data$play_id, .data$player_id) |>
     dplyr::mutate(
-      # we append a collapse separator to the string in order to search for matches
-      # including the separator to avoid 1 matching 10
-      more_stats = paste0(paste(stat_id, collapse = ";"), ";")
+      # we wrap the collapsed string in ";" in order to search for the pattern
+      # ";stat_id;" to avoid matching 1 with 10, 11, 21, etc.
+      more_stats = paste0(";", paste(stat_id, collapse = ";"), ";")
     ) |>
     dplyr::group_by(.data$season, .data$week, .data$play_id, .data$team) |>
     dplyr::mutate(
-      # we append a collapse separator to the string in order to search for matches
-      # including the separator to avoid 1 matching 10
-      team_stats = paste0(paste(stat_id, collapse = ";"), ";"),
+      # we wrap the collapsed string in ";" in order to search for the pattern
+      # ";stat_id;" to avoid matching 1 with 10, 11, 21, etc.
+      team_stats = paste0(";", paste(stat_id, collapse = ";"), ";"),
       team_play_air_yards = sum((stat_id %in% 111:112) * yards)
+    ) |>
+    # need to group by game and play here to avoid mixing of play IDs of different
+    # games in the same week
+    dplyr::group_by(.data$game_id, .data$play_id) |>
+    dplyr::mutate(
+      # we wrap the collapsed string in ";" in order to search for the pattern
+      # ";stat_id;" to avoid matching 1 with 10, 11, 21, etc.
+      all_stats = paste0(";", paste(stat_id, collapse = ";"), ";"),
+      play_punt_return_yards = sum((stat_id %in% 33:36) * yards)
     ) |>
     # compute team targets and team air yards for calculation of target share
     # and air yard share. Since it's relative, we need to be careful with the groups
     # depending on summary level
-    dplyr::group_by(!!!rlang::data_syms(
-      if (summary_level == "season") c("season", "team") else c("season", "week", "team")
-    )) |>
+    dplyr::group_by(
+      !!!rlang::data_syms(
+        if (summary_level == "season") {
+          c("season", "team")
+        } else {
+          c("season", "week", "team")
+        }
+      )
+    ) |>
     dplyr::mutate(
       team_targets = sum(stat_id == 115),
       team_air_yards = sum((stat_id %in% 111:112) * yards)
     ) |>
     dplyr::ungroup() |>
     dplyr::left_join(
-      playinfo, by = c("game_id", "play_id")
+      playinfo,
+      by = c("game_id", "play_id")
     ) |>
     dplyr::mutate(
       season_type = unname(s_type_vctr[.data$game_id]),
-      is_gwfg_attempt = unname(gwfg_vctr[paste(.data$game_id, .data$play_id, sep = "_")]) %ifna% 0L
+      is_gwfg_attempt = unname(gwfg_vctr[paste(
+        .data$game_id,
+        .data$play_id,
+        sep = "_"
+      )]) %ifna%
+        0L
     )
 
   # Check combination of summary_level and stat_type to set a helper that is
   # used to create the grouping variables
   grp_id <- data.table::fcase(
-    summary_level == "season" && stat_type == "player", "10",
-    summary_level == "season" && stat_type == "team",   "20",
-    summary_level == "week"   && stat_type == "player", "30",
-    summary_level == "week"   && stat_type == "team",   "40"
+    summary_level == "season" && stat_type == "player" , "10" ,
+    summary_level == "season" && stat_type == "team"   , "20" ,
+    summary_level == "week" && stat_type == "player"   , "30" ,
+    summary_level == "week" && stat_type == "team"     , "40"
   )
   # grp_vctr is used as character vector for joining pbp stats
-  grp_vctr <- switch (grp_id,
+  grp_vctr <- switch(
+    grp_id,
     "10" = c("season", "player_id"),
     "20" = c("season", "team"),
     "30" = c("season", "week", "player_id"),
@@ -191,22 +221,33 @@ calculate_stats <- function(seasons = nflreadr::most_recent_season(),
   passing_stats_from_pbp <- pbp |>
     dplyr::filter(.data$play_type %in% c("pass", "qb_spike")) |>
     dplyr::select(
-      "season", "week", "team" = "posteam",
-      "player_id" = "passer_player_id", "qb_epa", "cpoe"
+      "season",
+      "week",
+      "team" = "posteam",
+      "player_id" = "passer_player_id",
+      "qb_epa",
+      "cpoe"
     ) |>
     dplyr::group_by(!!!grp_vars) |>
     dplyr::summarise(
       passing_epa = sum(.data$qb_epa, na.rm = TRUE),
       # mean will return NaN if all values are NA, because we remove NA
-      passing_cpoe = if (any(!is.na(.data$cpoe))) mean(.data$cpoe, na.rm = TRUE) else NA_real_
+      passing_cpoe = if (any(!is.na(.data$cpoe))) {
+        mean(.data$cpoe, na.rm = TRUE)
+      } else {
+        NA_real_
+      }
     ) |>
     dplyr::ungroup()
 
   rushing_stats_from_pbp <- pbp |>
     dplyr::filter(.data$play_type %in% c("run", "qb_kneel")) |>
     dplyr::select(
-      "season", "week", "team" = "posteam",
-      "player_id" = "rusher_player_id", "epa"
+      "season",
+      "week",
+      "team" = "posteam",
+      "player_id" = "rusher_player_id",
+      "epa"
     ) |>
     dplyr::group_by(!!!grp_vars) |>
     dplyr::summarise(
@@ -217,8 +258,11 @@ calculate_stats <- function(seasons = nflreadr::most_recent_season(),
   receiving_stats_from_pbp <- pbp |>
     dplyr::filter(!is.na(.data$receiver_player_id)) |>
     dplyr::select(
-      "season", "week", "team" = "posteam",
-      "player_id" = "receiver_player_id", "epa"
+      "season",
+      "week",
+      "team" = "posteam",
+      "player_id" = "receiver_player_id",
+      "epa"
     ) |>
     dplyr::group_by(!!!grp_vars) |>
     dplyr::summarise(
@@ -229,7 +273,11 @@ calculate_stats <- function(seasons = nflreadr::most_recent_season(),
   stats <- playstats |>
     dplyr::group_by(!!!grp_vars) |>
     dplyr::summarise(
-      player_name = if (.env$stat_type == "player") custom_mode(.data$player_name, na.rm = TRUE) else NULL,
+      player_name = if (.env$stat_type == "player") {
+        custom_mode(.data$player_name, na.rm = TRUE)
+      } else {
+        NULL
+      },
       # Season Type #####################
       # if summary level is week, then we have to use the season type variable
       # from playstats as it could be REG or POST depending on the value of
@@ -237,7 +285,22 @@ calculate_stats <- function(seasons = nflreadr::most_recent_season(),
       # if summary level is season, then we collapse the values of season_type
       # this will make sure that season_type is only REG+POST if the user asked
       # for it AND if postseason data is available
-      season_type = if (.env$summary_level == "week") dplyr::first(.data$season_type) else paste(unique(.data$season_type), collapse = "+"),
+      season_type = if (.env$summary_level == "week") {
+        dplyr::first(.data$season_type)
+      } else {
+        paste(unique(.data$season_type), collapse = "+")
+      },
+
+      # Game ID #####################
+      # it's not strictly necessary to output game_id because we have
+      # season, week, team, and opponent information but it is convenient
+      # to add this here
+      # Only makes sense in case of weekly stats of course
+      game_id = if (.env$summary_level == "week") {
+        dplyr::first(.data$game_id)
+      } else {
+        NULL
+      },
 
       # Team Info #####################
       # recent_team if we do a season summary of player stats
@@ -245,16 +308,22 @@ calculate_stats <- function(seasons = nflreadr::most_recent_season(),
       recent_team = if (.env$grp_id == "10") dplyr::last(.data$team) else NULL,
       team = if (.env$grp_id == "30") dplyr::first(.data$team) else NULL,
       # opponent team if we do week summaries
-      opponent_team = if (.env$summary_level == "week"){
+      opponent_team = if (.env$summary_level == "week") {
         data.table::fifelse(
           dplyr::first(.data$team) == dplyr::first(.data$off),
           dplyr::first(.data$def),
           dplyr::first(.data$off)
         )
-      } else NULL,
+      } else {
+        NULL
+      },
 
       # number of games is only relevant if we summarise the season
-      games = if (.env$summary_level == "season") dplyr::n_distinct(.data$game_id) else NULL,
+      games = if (.env$summary_level == "season") {
+        dplyr::n_distinct(.data$game_id)
+      } else {
+        NULL
+      },
 
       # Offense #####################
       completions = sum(stat_id %in% 15:16),
@@ -269,43 +338,85 @@ calculate_stats <- function(seasons = nflreadr::most_recent_season(),
       # includes incompletions (111 = complete, 112 = incomplete)
       passing_air_yards = sum((stat_id %in% 111:112) * yards),
       # passing yac equals passing yards - air yards on completed passes
-      passing_yards_after_catch = .data$passing_yards - sum((stat_id == 111) * yards),
+      passing_yards_after_catch = .data$passing_yards -
+        sum((stat_id == 111) * yards),
       passing_first_downs = sum((stat_id %in% 15:16) & has_id(4, team_stats)),
       passing_2pt_conversions = sum(stat_id == 77),
       # this is a player stat and we skip it in team stats
-      pacr = if (.env$stat_type == "player") .data$passing_yards / .data$passing_air_yards else NULL,
+      pacr = if (.env$stat_type == "player") {
+        .data$passing_yards / .data$passing_air_yards
+      } else {
+        NULL
+      },
+      # "Explosives" (see #550 for discussion about the definition)
+      passing_10 = sum((stat_id %in% 15:16) * (yards >= 10)),
+      passing_16 = sum((stat_id %in% 15:16) * (yards >= 16)),
+      passing_20 = sum((stat_id %in% 15:16) * (yards >= 20)),
+      passing_40 = sum((stat_id %in% 15:16) * (yards >= 40)),
       # dakota = requires pbp,
 
       carries = sum(stat_id %in% 10:11),
       rushing_yards = sum((stat_id %in% 10:13) * yards),
-      rushing_tds = sum(stat_id %in% c(11,13)),
+      rushing_tds = sum(stat_id %in% c(11, 13)),
       rushing_fumbles = sum((stat_id %in% 10:11) & has_id(52:54, more_stats)),
-      rushing_fumbles_lost = sum((stat_id %in% 10:11) & has_id(106, more_stats)),
+      rushing_fumbles_lost = sum(
+        (stat_id %in% 10:11) & has_id(106, more_stats)
+      ),
       rushing_first_downs = sum((stat_id %in% 10:11) & has_id(3, team_stats)),
       rushing_2pt_conversions = sum(stat_id == 75),
+      # "Explosives" (see #550 for discussion about the definition)
+      rushing_10 = sum((stat_id %in% 10:13) * (yards >= 10)),
+      rushing_12 = sum((stat_id %in% 10:13) * (yards >= 12)),
+      rushing_20 = sum((stat_id %in% 10:13) * (yards >= 20)),
+      rushing_40 = sum((stat_id %in% 10:13) * (yards >= 40)),
 
       receptions = sum(stat_id %in% 21:22),
       targets = sum(stat_id == 115),
       receiving_yards = sum((stat_id %in% 21:24) * yards),
-      receiving_tds = sum(stat_id %in% c(22,24)),
+      receiving_tds = sum(stat_id %in% c(22, 24)),
       receiving_fumbles = sum((stat_id %in% 21:22) & has_id(52:54, more_stats)),
-      receiving_fumbles_lost = sum((stat_id %in% 21:22) & has_id(106, more_stats)),
+      receiving_fumbles_lost = sum(
+        (stat_id %in% 21:22) & has_id(106, more_stats)
+      ),
       # air_yards are counted in 111:112 but it is a passer stat not a receiver stat
       # so we count team air yards when a player accounted for a reception
       # team air yards will always equal the correct air yards as 111 and 112
       # cannot appear more than once per play.
       # If this ever changes, we can use pbp instead.
-      receiving_air_yards = if (.env$stat_type == "player"){
-        sum( (stat_id == 115) * .data$team_play_air_yards )
-      } else .data$passing_air_yards,
+      receiving_air_yards = if (.env$stat_type == "player") {
+        sum((stat_id == 115) * .data$team_play_air_yards)
+      } else {
+        .data$passing_air_yards
+      },
       receiving_yards_after_catch = sum((stat_id == 113) * yards),
       receiving_first_downs = sum((stat_id %in% 21:22) & has_id(4, team_stats)),
       receiving_2pt_conversions = sum(stat_id == 104),
+      # "Explosives" (see #550 for discussion about the definition)
+      receiving_10 = sum((stat_id %in% 21:24) * (yards >= 10)),
+      receiving_16 = sum((stat_id %in% 21:24) * (yards >= 16)),
+      receiving_20 = sum((stat_id %in% 21:24) * (yards >= 20)),
+      receiving_40 = sum((stat_id %in% 21:24) * (yards >= 40)),
       # these are player stats and we skip them in team stats
-      racr = if (.env$stat_type == "player") .data$receiving_yards / .data$receiving_air_yards else NULL,
-      target_share = if (.env$stat_type == "player") .data$targets / dplyr::first(.data$team_targets) else NULL,
-      air_yards_share = if (.env$stat_type == "player") .data$receiving_air_yards / dplyr::first(.data$team_air_yards) else NULL,
-      wopr = if (.env$stat_type == "player") 1.5 * .data$target_share + 0.7 * .data$air_yards_share else NULL,
+      racr = if (.env$stat_type == "player") {
+        .data$receiving_yards / .data$receiving_air_yards
+      } else {
+        NULL
+      },
+      target_share = if (.env$stat_type == "player") {
+        .data$targets / dplyr::first(.data$team_targets)
+      } else {
+        NULL
+      },
+      air_yards_share = if (.env$stat_type == "player") {
+        .data$receiving_air_yards / dplyr::first(.data$team_air_yards)
+      } else {
+        NULL
+      },
+      wopr = if (.env$stat_type == "player") {
+        1.5 * .data$target_share + 0.7 * .data$air_yards_share
+      } else {
+        NULL
+      },
 
       special_teams_tds = sum((special == 1) & stat_id %in% td_ids()),
 
@@ -318,14 +429,22 @@ calculate_stats <- function(seasons = nflreadr::most_recent_season(),
       def_tackles_for_loss_yards = sum((stat_id == 402) * yards),
       def_fumbles_forced = sum(stat_id == 91),
       def_sacks = sum(stat_id == 83) + 1 / 2 * sum(stat_id == 84),
-      def_sack_yards = sum((stat_id == 83) * -yards) + 1 / 2 * sum((stat_id == 84) * -yards),
+      def_sack_yards = sum((stat_id == 83) * -yards) +
+        1 / 2 * sum((stat_id == 84) * -yards),
       def_qb_hits = sum(stat_id == 110),
       def_interceptions = sum(stat_id %in% 25:26),
       def_interception_yards = sum((stat_id %in% 25:28) * yards),
       def_pass_defended = sum(stat_id == 85),
       def_tds = sum(team == def & special != 1 & stat_id %in% td_ids()),
-      def_fumbles = sum((team == def) & stat_id %in% 52:54),
+      # stat ID 54 is a fumble out of bounds. It's never counted alone,
+      # always in combination with 52 or 53.
+      def_fumbles = sum((team == def) & stat_id %in% 52:53),
       def_safeties = sum(stat_id == 89),
+      def_punt_blocks = sum(stat_id == 86),
+      def_pat_blocks = sum(stat_id == 87),
+      def_fg_blocks = sum(stat_id == 88),
+      def_2pt_atts = sum(stat_id == 403),
+      def_2pt_made = sum(stat_id == 404),
 
       # Misc #####################
       # mostly yards gained after blocked punts or fgs
@@ -333,15 +452,29 @@ calculate_stats <- function(seasons = nflreadr::most_recent_season(),
       fumble_recovery_own = sum(stat_id %in% 55:56),
       # 57, 58 don't count as recovery because player received a
       # lateral after recovery by other player
-      fumble_recovery_yards_own = sum(stat_id %in% 55:58),
+      fumble_recovery_yards_own = sum((stat_id %in% 55:58) * yards),
       fumble_recovery_opp = sum(stat_id %in% 59:60),
       # 61, 62 don't count as recovery because player received a
       # lateral after recovery by other player
-      fumble_recovery_yards_opp = sum(stat_id %in% 59:62),
+      fumble_recovery_yards_opp = sum((stat_id %in% 59:62) * yards),
       fumble_recovery_tds = sum(stat_id %in% c(56, 58, 60, 62)),
       penalties = sum(stat_id == 93),
       penalty_yards = sum((stat_id == 93) * yards),
       timeouts = if (.env$stat_type == "team") sum(stat_id == 68) else NULL,
+      # we are missing some fumbles on offense (see 515) so we just add
+      # totals here. These fumble stats count all fumbles regardless of
+      # the unit the player was on. This means that all above fumble stats
+      # are included here but we make sure not to loose any fumbles, esp. on offense
+      fumbles_forced_by_opp = sum(stat_id == 52),
+      fumbles_not_forced = sum(stat_id == 53),
+      fumbles_out_of_bounds = sum(stat_id == 54),
+      # we could tell users to just add the above three stats but fumbles are
+      # a bit confusing overall so it is ok to add a total counter that doesn't
+      # miss any fumbles.
+      # stat ID 54 is a fumble out of bounds. It's never counted alone,
+      # always in combination with 52 or 53. So we cannot add it to the total.
+      fumbles_total = sum(stat_id %in% 52:53),
+      fumbles_lost_total = sum(stat_id == 106),
 
       # Returning #####################
       punt_returns = sum(stat_id %in% 33:34),
@@ -361,20 +494,20 @@ calculate_stats <- function(seasons = nflreadr::most_recent_season(),
       fg_long = max((stat_id == 70) * yards) %0% NA_integer_,
       # avoid 0/0 = NaN
       fg_pct = if (.data$fg_att > 0) .data$fg_made / .data$fg_att else NA_real_,
-      fg_made_0_19 =  sum((stat_id == 70) * (yards %between% c(0, 19))),
+      fg_made_0_19 = sum((stat_id == 70) * (yards %between% c(0, 19))),
       fg_made_20_29 = sum((stat_id == 70) * (yards %between% c(20, 29))),
       fg_made_30_39 = sum((stat_id == 70) * (yards %between% c(30, 39))),
       fg_made_40_49 = sum((stat_id == 70) * (yards %between% c(40, 49))),
       fg_made_50_59 = sum((stat_id == 70) * (yards %between% c(50, 59))),
-      fg_made_60_ =   sum((stat_id == 70) * (yards >= 60)),
-      fg_missed_0_19 =  sum((stat_id == 69) * (yards %between% c(0, 19))),
+      fg_made_60_ = sum((stat_id == 70) * (yards >= 60)),
+      fg_missed_0_19 = sum((stat_id == 69) * (yards %between% c(0, 19))),
       fg_missed_20_29 = sum((stat_id == 69) * (yards %between% c(20, 29))),
       fg_missed_30_39 = sum((stat_id == 69) * (yards %between% c(30, 39))),
       fg_missed_40_49 = sum((stat_id == 69) * (yards %between% c(40, 49))),
       fg_missed_50_59 = sum((stat_id == 69) * (yards %between% c(50, 59))),
-      fg_missed_60_ =   sum((stat_id == 69) * (yards >= 60)),
-      fg_made_list =    fg_list(stat_id, yards, collapse_id = 70),
-      fg_missed_list =  fg_list(stat_id, yards, collapse_id = 69),
+      fg_missed_60_ = sum((stat_id == 69) * (yards >= 60)),
+      fg_made_list = fg_list(stat_id, yards, collapse_id = 70),
+      fg_missed_list = fg_list(stat_id, yards, collapse_id = 69),
       fg_blocked_list = fg_list(stat_id, yards, collapse_id = 71),
       fg_made_distance = sum((stat_id == 70) * yards),
       fg_missed_distance = sum((stat_id == 69) * yards),
@@ -384,13 +517,54 @@ calculate_stats <- function(seasons = nflreadr::most_recent_season(),
       pat_missed = sum(stat_id == 73),
       pat_blocked = sum(stat_id == 74),
       # avoid 0/0 = NaN
-      pat_pct = if (.data$pat_att > 0) .data$pat_made / .data$pat_att else NA_real_,
+      pat_pct = if (.data$pat_att > 0) {
+        .data$pat_made / .data$pat_att
+      } else {
+        NA_real_
+      },
       gwfg_made = sum((stat_id == 70) * is_gwfg_attempt),
       gwfg_att = sum((stat_id %in% 69:71) * is_gwfg_attempt),
       gwfg_missed = sum((stat_id == 69) * is_gwfg_attempt),
       gwfg_blocked = sum((stat_id == 71) * is_gwfg_attempt),
-      gwfg_distance = if (.env$summary_level == "week") sum((stat_id %in% 69:71) * is_gwfg_attempt * yards) else NULL,
-      gwfg_distance_list = if (.env$summary_level == "season") fg_list(stat_id, yards, collapse_id = 69:71, gwfg = is_gwfg_attempt) else NULL,
+      gwfg_distance = if (.env$summary_level == "week") {
+        sum((stat_id %in% 69:71) * is_gwfg_attempt * yards)
+      } else {
+        NULL
+      },
+      gwfg_distance_list = if (.env$summary_level == "season") {
+        fg_list(stat_id, yards, collapse_id = 69:71, gwfg = is_gwfg_attempt)
+      } else {
+        NULL
+      },
+
+      # Punts #####################
+      # stat ID 2 counts blocked punts that do not count as punt
+      pt_att = sum(stat_id %in% c(29, 31, 32)), # 31 probably unnecessary
+      pt_blocked = sum(stat_id == 2),
+      pt_long = max(stat_id %in% c(29, 32) * yards) %0% NA_integer_,
+      pt_yards = sum(stat_id %in% c(29, 32) * yards),
+      pt_inside_20 = sum(stat_id == 30),
+      # the following stats are a bit special as we need opponent team stats
+      # to get the counts right. That's what 'all_stats' is for
+      # stat IDs 37, 38, 39 (punts oob, downed, fair caught) are assigned to
+      # the receiving team (or to the receiver in case of 39)
+      # Also the number of returns, return TDs and the yardage
+      pt_out_of_bounds = sum((stat_id == 29) & has_id(37, all_stats)),
+      pt_downed = sum((stat_id == 29) & has_id(38, all_stats)),
+      pt_touchback = sum(stat_id == 32),
+      pt_fair_caught = sum((stat_id == 29) & has_id(39, all_stats)),
+      pt_returned = sum(
+        (stat_id %in% c(2, 29, 31, 32)) & has_id(33:34, all_stats)
+      ),
+      pt_return_yards = sum(
+        (stat_id %in% c(2, 29, 31, 32)) * .data$play_punt_return_yards
+      ),
+      pt_return_tds = sum(
+        (stat_id %in% c(2, 29, 31, 32)) & has_id(c(34, 36), all_stats)
+      ),
+      pt_net_yards = .data$pt_yards -
+        .data$pt_return_yards -
+        .data$pt_touchback * 20L
     ) |>
     dplyr::ungroup() |>
     dplyr::mutate_if(
@@ -398,14 +572,15 @@ calculate_stats <- function(seasons = nflreadr::most_recent_season(),
       .funs = ~ dplyr::na_if(.x, "")
     ) |>
     # Join PBP Stats #####################
-    dplyr::left_join(passing_stats_from_pbp,   by = grp_vctr) |>
-    dplyr::left_join(rushing_stats_from_pbp,   by = grp_vctr) |>
+    dplyr::left_join(passing_stats_from_pbp, by = grp_vctr) |>
+    dplyr::left_join(rushing_stats_from_pbp, by = grp_vctr) |>
     dplyr::left_join(receiving_stats_from_pbp, by = grp_vctr) |>
     # relocate epa variables. This could be done with dplyr::relocate
     # but we want to be compatible with older dplyr versions
     dplyr::select(
       "season":"passing_first_downs",
-      "passing_epa", "passing_cpoe",
+      "passing_epa",
+      "passing_cpoe",
       "passing_2pt_conversions":"rushing_first_downs",
       "rushing_epa",
       "rushing_2pt_conversions":"receiving_first_downs",
@@ -415,7 +590,7 @@ calculate_stats <- function(seasons = nflreadr::most_recent_season(),
     dplyr::arrange(!!!grp_vars)
 
   # Apply Player Modifications #####################
-  if (stat_type == "player"){
+  if (stat_type == "player") {
     # need newer version of nflreadr to use load_players
     rlang::check_installed("nflreadr (>= 1.3.0)", "to join player information.")
 
@@ -450,14 +625,24 @@ calculate_stats <- function(seasons = nflreadr::most_recent_season(),
           TRUE ~ .data$racr
         ),
         # Fantasy #####################
-        fantasy_points =
-          1 / 25 * .data$passing_yards +
-          4 *      .data$passing_tds +
-          -2 *     .data$passing_interceptions +
+        fantasy_points = 1 /
+          25 *
+          .data$passing_yards +
+          4 * .data$passing_tds +
+          -2 * .data$passing_interceptions +
           1 / 10 * (.data$rushing_yards + .data$receiving_yards) +
-          6 *      (.data$rushing_tds + .data$receiving_tds + .data$special_teams_tds) +
-          2 *      (.data$passing_2pt_conversions + .data$rushing_2pt_conversions + .data$receiving_2pt_conversions) +
-          -2 *     (.data$sack_fumbles_lost + .data$rushing_fumbles_lost + .data$receiving_fumbles_lost),
+          6 *
+            (.data$rushing_tds +
+              .data$receiving_tds +
+              .data$special_teams_tds) +
+          2 *
+            (.data$passing_2pt_conversions +
+              .data$rushing_2pt_conversions +
+              .data$receiving_2pt_conversions) +
+          -2 *
+            (.data$sack_fumbles_lost +
+              .data$rushing_fumbles_lost +
+              .data$receiving_fumbles_lost),
 
         fantasy_points_ppr = .data$fantasy_points + .data$receptions
       ) |>
@@ -473,7 +658,9 @@ calculate_stats <- function(seasons = nflreadr::most_recent_season(),
       )
   }
 
-  if (custom_pbp) attr(stats, "custom_pbp") <- TRUE
+  if (custom_pbp) {
+    attr(stats, "custom_pbp") <- TRUE
+  }
 
   stats
 }
@@ -482,27 +669,41 @@ calculate_stats <- function(seasons = nflreadr::most_recent_season(),
 # We do this differently here because it's only a bunch of variables
 # and the code is more readable
 utils::globalVariables(c(
-  "stat_id", "yards", "more_stats", "team_stats", "team",
-  "def", "off", "special", "is_gwfg_attempt"
+  "stat_id",
+  "yards",
+  "more_stats",
+  "team_stats",
+  "all_stats",
+  "team",
+  "def",
+  "off",
+  "special",
+  "is_gwfg_attempt"
 ))
 
 load_playstats <- function(seasons = nflreadr::most_recent_season()) {
+  if (isTRUE(seasons)) {
+    seasons <- seq(1999, nflreadr::most_recent_season())
+  }
 
-  if(isTRUE(seasons)) seasons <- seq(1999, nflreadr::most_recent_season())
+  stopifnot(
+    is.numeric(seasons),
+    seasons >= 1999,
+    seasons <= nflreadr::most_recent_season()
+  )
 
-  stopifnot(is.numeric(seasons),
-            seasons >= 1999,
-            seasons <= nflreadr::most_recent_season())
-
-  urls <- paste0("https://github.com/nflverse/nflverse-pbp/releases/download/playstats/play_stats_",
-                 seasons, ".rds")
+  urls <- paste0(
+    "https://github.com/nflverse/nflverse-pbp/releases/download/playstats/play_stats_",
+    seasons,
+    ".rds"
+  )
 
   out <- nflreadr::load_from_url(urls, seasons = TRUE, nflverse = FALSE)
 
   out
 }
 
-fg_list <- function(stat_ids, yards, collapse_id, gwfg = NULL){
+fg_list <- function(stat_ids, yards, collapse_id, gwfg = NULL) {
   if (is.null(gwfg)) {
     paste(
       yards[stat_ids == collapse_id],
@@ -520,25 +721,51 @@ fg_list <- function(stat_ids, yards, collapse_id, gwfg = NULL){
 
 `%ifna%` <- function(lhs, rhs) data.table::fifelse(is.na(lhs), rhs, lhs)
 
-has_id <- function(id, all_ids){
-  stringr::str_detect(all_ids, paste0(id, ";", collapse = "|"))
+has_id <- function(id, all_ids) {
+  stringr::str_detect(all_ids, paste0(";", id, ";", collapse = "|"))
 }
 
-td_ids <- function(){
+td_ids <- function() {
   c(
-    11, 13, 16, 18, 22, 24, 26, 28, 34,
-    36, 46, 48,
+    11,
+    13,
+    16,
+    18,
+    22,
+    24,
+    26,
+    28,
+    34,
+    36,
+    46,
+    48,
     # 56, 58, 60, 62, # 56-62 are separately counted in fumble_recovery_tds
-    64, 108
+    64,
+    108
   )
 }
 
 stats_validate_pbp <- function(pbp) {
   required_names <- c(
-    "season", "game_id", "play_id", "posteam", "defteam", "special",
-    "season_type", "away_score", "home_score", "field_goal_attempt",
-    "fixed_drive", "score_differential", "play_type", "week",
-    "passer_player_id", "qb_epa", "cpoe", "rusher_player_id", "epa",
+    "season",
+    "game_id",
+    "play_id",
+    "posteam",
+    "defteam",
+    "special",
+    "season_type",
+    "away_score",
+    "home_score",
+    "field_goal_attempt",
+    "fixed_drive",
+    "score_differential",
+    "play_type",
+    "week",
+    "passer_player_id",
+    "qb_epa",
+    "cpoe",
+    "rusher_player_id",
+    "epa",
     "receiver_player_id"
   )
   available_names <- names(pbp)
