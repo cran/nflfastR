@@ -65,11 +65,19 @@
 #' @export
 #'
 #' @examples
+#' \dontshow{
+#' # limit threads in R CMD check (CRAN notes CPU time > 2.5 x elapsed)
+#' old_dt_threads <- data.table::setDTthreads(2)
+#' xgboost::xgb.set.config(nthread = 2)
+#' }
 #' \donttest{
 #' con <- DBI::dbConnect(duckdb::duckdb())
 #' try({# to avoid CRAN test problems
 #' update_pbp_db(con, seasons = 2024)
 #' })
+#' }
+#' \dontshow{
+#' data.table::setDTthreads(old_dt_threads)
 #' }
 update_pbp_db <- function(
   conn,
@@ -89,7 +97,10 @@ update_pbp_db <- function(
     )
   }
 
-  rule_header("Update nflverse Play-by-Play Data in Connected Database")
+  print_rule(
+    "Update nflverse Play-by-Play Data in Connected Database",
+    version = TRUE
+  )
 
   # msg_name is the table name used in cli messages. We need it because `name`
   # could be a call to DBI::SQL() or DBI::Id()
@@ -111,7 +122,7 @@ update_pbp_db <- function(
         msg_name = msg_name
       )
     } else {
-      rule_footer("ABORTED")
+      print_rule("ABORTED")
       return(invisible(conn))
     }
   }
@@ -148,7 +159,7 @@ update_pbp_db <- function(
           msg_name = msg_name
         )
       } else {
-        rule_footer("ABORTED")
+        print_rule("ABORTED")
         return(invisible(conn))
       }
     }
@@ -201,12 +212,14 @@ update_pbp_db <- function(
     )
     # Let user know that some games are still missing
     still_missing <- setdiff(missing_games, new_ids)
-    vec <- cli::cli_vec(still_missing, list("vec-trunc" = 5L))
-    cli_message(
-      "Raw pbp data for the following {cli::no(length(still_missing))} game{?s} \\
-      still missing: {.val {vec}}. Please try again in about 10 minutes.",
-      .cli_fct = cli::cli_alert_warning
-    )
+    if (length(still_missing) > 0) {
+      vec <- cli::cli_vec(still_missing, list("vec-trunc" = 5L))
+      cli_message(
+        "Raw pbp data for the following {cli::no(length(still_missing))} game{?s} \\
+        still missing: {.val {vec}}. Please try again in about 10 minutes.",
+        .cli_fct = cli::cli_alert_warning
+      )
+    }
   }
 
   # Remove Dummy ------------------------------------------------------------
@@ -217,7 +230,7 @@ update_pbp_db <- function(
     "Database update completed",
     .cli_fct = cli::cli_alert_success
   )
-  rule_footer("DONE")
+  print_rule("DONE")
 
   invisible(conn)
 }
@@ -300,7 +313,7 @@ completed_game_ids <- function(seasons) {
   scheds <- nflreadr::load_schedules(seasons = seasons)
   scheds <- data.table::setDT(scheds)
   scheds[
-    !is.na(result) & !game_id %in% missing_raw_games,
+    !is.na(result) & !game_id %chin% missing_raw_games,
     game_id
   ]
 }

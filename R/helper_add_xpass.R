@@ -1,16 +1,13 @@
-################################################################################
-# Author: Ben Baldwin
-# Stlyeguide: styler::tidyverse_style()
-################################################################################
-
 #' Add expected pass columns
 #'
 #' @inheritParams clean_pbp
-#' @description Build columns from the expected dropback model. Will return
-#' `NA` on data prior to 2006 since that was before NFL started marking scrambles.
-#' Must be run on a dataframe that has already had [clean_pbp()] run on it.
-#' Note that the functions [build_nflfastR_pbp()] and
-#' the database function [update_db()] already include this function.
+#' @description Build columns from the expected dropback model. The model
+#' gives the probability of a dropback (a pass, sack, or scramble) from the game
+#' situation only: down, distance, field position, score, time remaining,
+#' timeouts, and the era of the season (for league-wide trends). It doesn't
+#' know anything about the teams. Must be run on a dataframe that has already had
+#' [clean_pbp()] run on it. Note that the functions [build_nflfastR_pbp()] and
+#' the database function [update_pbp_db()] already include this function.
 #' @return The input Data Frame of the parameter `pbp` with the following columns
 #' added:
 #' \describe{
@@ -20,97 +17,108 @@
 #' @export
 add_xpass <- function(pbp, ...) {
   if (nrow(pbp) == 0) {
-    user_message("Nothing to do. Return passed data frame.", "info")
+    cli_message("Nothing to do. Return passed data frame.")
     return(pbp)
   }
-  pbp <- pbp |> dplyr::select(-dplyr::any_of(c("xpass", "pass_oe")))
-  plays <- prepare_xpass_data(pbp)
+  by_ref <- in_pipeline(pbp, ...)
+  d <- if (by_ref) pbp else as_pbp_dt(pbp)
+  drop <- intersect(c("xpass", "pass_oe"), names(d))
+  if (length(drop) > 0) {
+    data.table::set(d, j = drop, value = NULL)
+  }
+  plays <- prepare_xpass_data(d)
+  valid <- which(plays$valid_play == 1)
 
-  if (!nrow(plays |> dplyr::filter(.data$valid_play == 1)) == 0) {
-    user_message("Computing xpass...", "todo")
+  if (length(valid) > 0) {
+    cli_message("Computing xpass...", .cli_fct = cli::cli_ul)
 
-    pred <- stats::predict(
-      load_model("xpass"),
-      as.matrix(plays |> dplyr::select(-"valid_play"))
-    ) |>
-      tibble::as_tibble() |>
-      dplyr::rename(xpass = "value") |>
-      dplyr::bind_cols(plays) |>
-      dplyr::select("xpass", "valid_play")
-
-    pbp <- pbp |>
-      dplyr::bind_cols(pred) |>
-      dplyr::mutate(
-        xpass = dplyr::if_else(
-          .data$valid_play == 1,
-          .data$xpass,
-          NA_real_
-        ),
-        pass_oe = dplyr::if_else(
-          !is.na(.data$xpass),
-          100 * (.data$pass - .data$xpass),
-          NA_real_
-        ),
-        pass_oe = dplyr::if_else(
-          .data$rush == 0 & .data$pass == 0,
-          NA_real_,
-          .data$pass_oe
-        )
-      ) |>
-      dplyr::select(-"valid_play")
-
-    message_completed("added xpass and pass_oe", ...)
-  } else {
-    pbp <- pbp |>
-      dplyr::mutate(
-        xpass = NA_real_,
-        pass_oe = NA_real_
+    # the model is only needed for valid plays
+    xpass <- rep(NA_real_, nrow(d))
+    xpass[valid] <- stats::predict(
+      xpass_booster(),
+      model_matrix(
+        subset_columns(plays, valid, xpass_model_features),
+        xpass_model_features
       )
-    user_message(
-      "No non-NA values for xpass calculation detected. xpass and pass_oe set to NA",
-      "info"
+    )
+    data.table::set(d, j = "xpass", value = xpass)
+    # (fifelse() because a missing rush or pass makes pass_oe missing)
+    d[,
+      pass_oe := data.table::fifelse(
+        rush == 0 & pass == 0,
+        NA_real_,
+        100 * (pass - xpass)
+      )
+    ]
+
+    cli_message("added xpass and pass_oe", .cli_fct = cli::cli_alert_success)
+  } else {
+    data.table::set(d, j = c("xpass", "pass_oe"), value = NA_real_)
+    cli_message(
+      "No non-NA values for xpass calculation detected. xpass and pass_oe set to NA"
     )
   }
-  return(pbp)
+  if (by_ref) d else as_input_type(d, pbp)
 }
 
+# The features of the xpass model and valid_play as list of columns
 prepare_xpass_data <- function(pbp) {
-  plays <- pbp |>
-    dplyr::mutate(
-      valid_play = dplyr::if_else(
-        .data$season >= 2006 &
-          .data$play_type %in% c("no_play", "pass", "run") &
-          !is.na(.data$posteam) &
-          !is.na(.data$down) &
-          !is.na(.data$defteam_timeouts_remaining) &
-          !is.na(.data$posteam_timeouts_remaining) &
-          !is.na(.data$yardline_100) &
-          !is.na(.data$score_differential),
-        1,
-        0
-      )
-    ) |>
-    make_model_mutations() |>
-    dplyr::select(
-      "valid_play",
-      "down",
-      "ydstogo",
-      "yardline_100",
-      "qtr",
-      "wp",
-      "vegas_wp",
-      "era2",
-      "era3",
-      "era4",
-      "score_differential",
-      "home",
-      "half_seconds_remaining",
-      "posteam_timeouts_remaining",
-      "defteam_timeouts_remaining",
-      "outdoors",
-      "retractable",
-      "dome"
-    )
+  # a list of columns, so the era columns don't change pbp
+  plays <- as.list(pbp)
+  # the eras of make_model_mutations(), except that 2001 belongs to era1: it is
+  # the only supported season of era0
+  plays$era1 <- as.numeric(plays$season <= 2005)
+  plays$era2 <- as.numeric(plays$season > 2005 & plays$season <= 2013)
+  plays$era3 <- as.numeric(plays$season > 2013 & plays$season <= 2017)
+  plays$era4 <- as.numeric(plays$season > 2017)
+  # no xpass in 1999 and 2000: these seasons aren't supported anymore (#568)
+  plays$valid_play <- as.numeric(
+    plays$season >= 2001 &
+      plays$play_type %chin%
+        c("no_play", "pass", "run") &
+      !is.na(plays$posteam) &
+      !is.na(plays$down) &
+      !is.na(plays$defteam_timeouts_remaining) &
+      !is.na(plays$posteam_timeouts_remaining) &
+      !is.na(plays$yardline_100) &
+      !is.na(plays$score_differential)
+  )
+  plays
+}
 
-  return(plays)
+# The expected dropback model is an xgboost model of `pass` on all plays with a
+# down that are a dropback or a run (penalties included, kneels and spikes not)
+# since 2001. It only knows the game situation and the era of the season, which
+# lets it follow league-wide trends. The eras are the ones of the other models
+# (see make_model_mutations()), except that 2001 belongs to era1 (2001 to 2005)
+# and there is no era0: 1999 and 2000 aren't supported anymore (#568), which
+# would leave era0 with a single season. It has no team strength (pregame line)
+# and no win probability, so it doesn't change when a win probability model
+# does.
+#
+# Built by data-raw/xpass_model.R and stored in R/sysdata.rda as `xpass_model`
+# (list with the xgboost model as raw UBJSON).
+xpass_model_features <- c(
+  "down",
+  "ydstogo",
+  "yardline_100",
+  "score_differential",
+  "half_seconds_remaining",
+  "game_seconds_remaining",
+  "posteam_timeouts_remaining",
+  "defteam_timeouts_remaining",
+  "qtr",
+  "era1",
+  "era2",
+  "era3",
+  "era4"
+)
+
+xpass_booster <- function() {
+  load_booster(
+    "xpass",
+    xpass_model$trees_raw,
+    "expected pass model",
+    xpass_model$xgboost_version
+  )
 }

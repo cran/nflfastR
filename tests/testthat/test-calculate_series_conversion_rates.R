@@ -1,21 +1,28 @@
-test_that("calculate_series_conversion_rates works", {
-  # This test used to run on CRAN but their changes to env vars which cause
-  # check NOTES for multi-threading forced us to skip on cran.
-  skip_on_cran()
+test_that("calculate_series_conversion_rates covers all series cases", {
+  pbp <- series_test_pbp()
 
-  pbp <- load_test_pbp()
+  expect_snapshot_value(
+    calculate_series_conversion_rates(pbp, weekly = FALSE),
+    style = "deparse"
+  )
+  expect_snapshot_value(
+    calculate_series_conversion_rates(pbp, weekly = TRUE),
+    style = "deparse"
+  )
+})
 
-  sc <- calculate_series_conversion_rates(pbp = pbp, weekly = FALSE) |>
-    round_double_to_digits()
-  sc_weekly <- calculate_series_conversion_rates(pbp = pbp, weekly = TRUE) |>
-    round_double_to_digits()
+test_that("calculate_series_conversion_rates checks the columns of pbp", {
+  pbp <- series_test_pbp()
+  pbp$series <- NULL
+  pbp$down <- NULL
 
-  exp_sc <- load_expectation("sc")
-  exp_sc_weekly <- load_expectation("sc_weekly")
+  expect_snapshot(calculate_series_conversion_rates(pbp), error = TRUE)
+})
 
-  expect_s3_class(sc, "tbl_df")
-  expect_s3_class(sc_weekly, "tbl_df")
-
-  expect_equal(sc, exp_sc)
-  expect_equal(sc_weekly, exp_sc_weekly)
+test_that("calculate_series_conversion_rates doesn't change its input", {
+  expect_input_unchanged(
+    calculate_series_conversion_rates,
+    series_test_pbp(),
+    same_class = FALSE
+  )
 })

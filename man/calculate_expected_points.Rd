@@ -19,7 +19,7 @@ The original pbp_data with the following columns appended to it:
 \item{opp_td_prob}{probability of next score opponent touchdown this half.}
 \item{fg_prob}{probability next score field goal this half.}
 \item{safety_prob}{probability next score safety this half.}
-\item{td_prob}{probability text score touchdown this half.}
+\item{td_prob}{probability next score touchdown this half.}
 }
 }
 \description{
@@ -31,12 +31,22 @@ ydstogo, posteam_timeouts_remaining, defteam_timeouts_remaining
 }
 \details{
 Computes expected points for provided plays. Returns the data with
-probabilities of each scoring event and EP added. The following columns
+probabilities of each scoring event and EP added. Scoring events are valued
+as the points scored minus the expected points of the possession the other
+team gets afterwards (a kickoff touchback, which depends on the season and
+the clock). The clock is \code{half_seconds_remaining}, which is all that is
+needed, since it is equivalent to the quarter and the time remaining in the
+quarter (a half is two quarters). In overtime, the value of a score also
+depends on the overtime rules and the possession, which is used if the data
+has \code{qtr}, \code{game_id}, \code{drive} and \code{score_differential}. The possessions are
+counted from the lowest \code{drive} of each overtime game, so all of the
+overtime plays of a game from its start have to be in the data. The following columns
 must be present:
 \itemize{
 \item{season}
 \item{home_team}
 \item{posteam}
+\item{location (optional: 'Neutral' for a neutral site game, in which both teams are treated as away teams)}
 \item{roof (coded as 'outdoors', 'dome', or 'open'/'closed'/NA (retractable))}
 \item{half_seconds_remaining}
 \item{yardline_100}
@@ -49,22 +59,21 @@ must be present:
 \examples{
 \donttest{
 try({# to avoid CRAN test problems
-library(dplyr)
-data <- tibble::tibble(
-"season" = 1999:2019,
+data <- data.frame(
+"season" = 2001:2019,
 "home_team" = "SEA",
 "posteam" = "SEA",
 "roof" = "outdoors",
 "half_seconds_remaining" = 1800,
-"yardline_100" = c(rep(80, 17), rep(75, 4)),
+"yardline_100" = c(rep(80, 15), rep(75, 4)),
 "down" = 1,
 "ydstogo" = 10,
 "posteam_timeouts_remaining" = 3,
 "defteam_timeouts_remaining" = 3
 )
 
-nflfastR::calculate_expected_points(data) |>
-  dplyr::select(season, yardline_100, td_prob, ep)
+ep <- nflfastR::calculate_expected_points(data)
+ep[c("season", "yardline_100", "td_prob", "ep")]
 })
 }
 }

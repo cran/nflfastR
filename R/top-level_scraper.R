@@ -1,9 +1,3 @@
-################################################################################
-# Author: Sebastian Carl
-# Purpose: Top-Level functions which will be made available through the package
-# Code Style Guide: styler::tidyverse_style()
-################################################################################
-
 # pbp ---------------------------------------------------------------------
 
 #' Get NFL Play by Play Data
@@ -20,9 +14,8 @@
 #'   See [save_raw_pbp()] for additional information.
 #' @param ... Additional arguments passed to the scraping functions (for internal use)
 #' @param in_builder If \code{TRUE}, the final message will be suppressed (for usage inside of \code{\link{build_nflfastR_pbp}}).
-#' @details To load valid game_ids please use the package function
-#' \code{\link{fast_scraper_schedules}} (the function can directly handle the
-#' output of that function)
+#' @details To load valid game_ids please use [nflreadr::load_schedules()]
+#' (the function can directly handle the output of that function).
 #' @seealso For information on parallel processing and progress updates please
 #' see [nflfastR].
 #' @seealso [build_nflfastR_pbp()], [save_raw_pbp()]
@@ -385,6 +378,11 @@
 #' }
 #' @export
 #' @examples
+#' \dontshow{
+#' # limit threads in R CMD check (CRAN notes CPU time > 2.5 x elapsed)
+#' old_dt_threads <- data.table::setDTthreads(2)
+#' xgboost::xgb.set.config(nthread = 2)
+#' }
 #' \donttest{
 #' # Get pbp data for two games
 #' try({# to avoid CRAN test problems
@@ -393,11 +391,10 @@
 #'
 #'
 #' # It is also possible to directly use the
-#' # output of `fast_scraper_schedules` as input
+#' # output of `nflreadr::load_schedules()` as input
 #' try({# to avoid CRAN test problems
-#' library(dplyr, warn.conflicts = FALSE)
-#' fast_scraper_schedules(2020) |>
-#'   slice_tail(n = 3) |>
+#' nflreadr::load_schedules(2020) |>
+#'   subset(game_type %in% c("CON", "SB")) |>
 #'   fast_scraper()
 #' })
 #'
@@ -405,6 +402,9 @@
 #' # Close open connections for R CMD Check
 #' future::plan("sequential")
 #' }
+#' }
+#' \dontshow{
+#' data.table::setDTthreads(old_dt_threads)
 #' }
 fast_scraper <- function(
   game_ids,
@@ -420,7 +420,7 @@ fast_scraper <- function(
     cli::cli_abort("Param {.code game_ids} is not a valid vector!")
   }
 
-  if (length(game_ids) > 1 && is_sequential()) {
+  if (length(game_ids) > 1 && is_sequential() && is_verbose()) {
     cli::cli_alert_info(
       c(
         "It is recommended to use parallel processing when trying to load multiple games.",
@@ -437,40 +437,38 @@ fast_scraper <- function(
   # try pak::pak("nflverse/nflfastR@v5.2.0")
   game_ids <- check_for_dropped_seasons(game_ids)
 
-  suppressWarnings({
-    p <- progressr::progressor(along = game_ids)
-    pbp <- furrr::future_map_dfr(
-      game_ids,
-      function(x, p, dir, ...) {
-        plays <- please_work(get_pbp_nfl)(x, dir = dir, ...)
-        p(sprintf("ID=%s", as.character(x)))
-        return(plays)
-      },
-      p,
-      dir = dir,
-      ...
+  p <- progressr::progressor(along = game_ids)
+  # furrr has a fixed overhead that isn't worth it for a single game
+  map_games <- if (length(game_ids) == 1) lapply else furrr::future_map
+  pbp <- map_games(game_ids, load_game, p, dir = dir, ...) |>
+    data.table::rbindlist(use.names = TRUE, fill = TRUE)
+
+  if (length(pbp) != 0) {
+    cli_message(
+      "Download finished. Adding variables...",
+      .cli_fct = cli::cli_alert_success
     )
+    # from here on, all steps change this one data.table by reference
+    pbp <- pbp |>
+      add_game_data(...) |>
+      add_nflscrapr_mutations() |>
+      add_ep() |>
+      add_air_yac_ep() |>
+      add_wp() |>
+      add_air_yac_wp() |>
+      add_cp() |>
+      add_drive_results() |>
+      add_series_data() |>
+      restore_kickoff_attempt() |>
+      select_variables()
+  }
 
-    if (length(pbp) != 0) {
-      user_message("Download finished. Adding variables...", "done")
-      pbp <- pbp |>
-        add_game_data(...) |>
-        add_nflscrapr_mutations() |>
-        add_ep() |>
-        add_air_yac_ep() |>
-        add_wp() |>
-        add_air_yac_wp() |>
-        add_cp() |>
-        add_drive_results() |>
-        add_series_data() |>
-        restore_kickoff_attempt() |>
-        select_variables()
-    }
-  })
-
+  # build_nflfastR_pbp() continues with the data.table
+  if (in_builder && data.table::is.data.table(pbp)) {
+    return(pbp)
+  }
   if (!in_builder) {
-    str <- paste0(my_time(), " | Procedure completed.")
-    cli::cli_alert_success("{.field {str}}")
+    cli_message("Procedure completed.", .cli_fct = cli::cli_alert_success)
   }
   make_nflverse_data(pbp)
 }
@@ -478,12 +476,34 @@ fast_scraper <- function(
 
 # roster ------------------------------------------------------------------
 
+# Parses one game for fast_scraper(). Defined here and not inside
+# fast_scraper(), so furrr only sends this function to the workers and not the
+# environment of fast_scraper() with its arguments. Patches that don't fit the
+# raw data anymore are for the maintainers (check_pbp_patches()), not the
+# users, so their warnings are muffled.
+load_game <- function(x, p, dir, ...) {
+  plays <- tryCatch(
+    withCallingHandlers(
+      get_pbp_nfl(x, dir = dir, ...),
+      nflfastR_patch_not_applied = \(w) invokeRestart("muffleWarning")
+    ),
+    # a game that fails doesn't stop the others
+    error = function(e) {
+      cli::cli_alert_warning(conditionMessage(e))
+      data.frame()
+    }
+  )
+  p(sprintf("ID=%s", as.character(x)))
+  plays
+}
+
 #' Load Team Rosters for Multiple Seasons
 #'
 #' @description
 #' `r lifecycle::badge("deprecated")`
 #'
-#' This function was deprecated. Please use [`nflreadr::load_rosters`].
+#' `fast_scraper_roster()` was deprecated in nflfastR 5.2.0 and will be removed
+#' in a future release. Please use [nflreadr::load_rosters()] instead.
 #'
 #' @details See [`nflreadr::load_rosters`] for details.
 #' @inheritDotParams nflreadr::load_rosters
@@ -492,11 +512,20 @@ fast_scraper <- function(
 #' see [nflfastR].
 #' @keywords internal
 #' @examples
+#' \dontshow{
+#' # limit threads in R CMD check (CRAN notes CPU time > 2.5 x elapsed)
+#' old_dt_threads <- data.table::setDTthreads(2)
+#' xgboost::xgb.set.config(nthread = 2)
+#' }
 #' \donttest{
-#' # Roster of the 2019 and 2020 seasons
 #' try({# to avoid CRAN test problems
 #' # fast_scraper_roster(2019:2020)
+#' # ->
+#' nflreadr::load_rosters(2019:2020)
 #' })
+#' }
+#' \dontshow{
+#' data.table::setDTthreads(old_dt_threads)
 #' }
 #' @export
 fast_scraper_roster <- function(...) {
@@ -515,7 +544,9 @@ fast_scraper_roster <- function(...) {
 #' @description
 #' `r lifecycle::badge("deprecated")`
 #'
-#' This function was deprecated. Please use [`nflreadr::load_schedules`].
+#' `fast_scraper_schedules()` was deprecated in nflfastR 5.2.0 and will be
+#' removed in a future release. Please use [nflreadr::load_schedules()]
+#' instead.
 #'
 #' @details See [`nflreadr::load_schedules`] for details.
 #' @inheritDotParams nflreadr::load_schedules
@@ -525,9 +556,10 @@ fast_scraper_roster <- function(...) {
 #' @keywords internal
 #' @examples
 #'\donttest{
-#' # Get schedules for the whole 2015 - 2018 seasons
 #' try({# to avoid CRAN test problems
 #' # fast_scraper_schedules(2015:2018)
+#' # ->
+#' nflreadr::load_schedules(2015:2018)
 #' })
 #' }
 #' @export

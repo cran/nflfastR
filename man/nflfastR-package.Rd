@@ -60,7 +60,7 @@ this should be the appropriate plan but please make sure it truly is.
 After the session is freshly restarted please check if the above method worked
 by running the next line. If the output is \code{FALSE} you successfully set up a
 default non-sequential \code{\link[future:plan]{future::plan()}}. If the output is \code{TRUE} all functions
-will behave like they were called with \code{\link[purrr:map]{purrr::map()}} and NOT in multisession.
+will behave like they were called with \code{purrr::map()} and NOT in multisession.
 
 \if{html}{\out{<div class="sourceCode">}}\preformatted{inherits(future::plan(), "sequential")
 }\if{html}{\out{</div>}}
@@ -116,6 +116,19 @@ For more information how to work with progress handlers please see \link[progres
 
 For more information on \code{.Rprofile} please see
 \href{https://rstats.wtf/r-startup.html}{this book chapter}.
+}
+
+\subsection{Turn Off Messages}{
+
+The functions that build play-by-play data print a message for every step,
+and \code{\link[=save_raw_pbp]{save_raw_pbp()}} shows the progress of its downloads. To turn them off,
+e.g. when building single games repeatedly, set
+
+\if{html}{\out{<div class="sourceCode">}}\preformatted{options(nflfastR.verbose = FALSE)
+}\if{html}{\out{</div>}}
+
+Warnings and errors are still shown. This also skips a few milliseconds per
+message.
 }
 }
 

@@ -8,12 +8,22 @@
 #'
 #' @param pbp_data Play-by-play dataset to estimate expected points for.
 #' @details Computes expected points for provided plays. Returns the data with
-#' probabilities of each scoring event and EP added. The following columns
+#' probabilities of each scoring event and EP added. Scoring events are valued
+#' as the points scored minus the expected points of the possession the other
+#' team gets afterwards (a kickoff touchback, which depends on the season and
+#' the clock). The clock is `half_seconds_remaining`, which is all that is
+#' needed, since it is equivalent to the quarter and the time remaining in the
+#' quarter (a half is two quarters). In overtime, the value of a score also
+#' depends on the overtime rules and the possession, which is used if the data
+#' has `qtr`, `game_id`, `drive` and `score_differential`. The possessions are
+#' counted from the lowest `drive` of each overtime game, so all of the
+#' overtime plays of a game from its start have to be in the data. The following columns
 #' must be present:
 #' \itemize{
 #' \item{season}
 #' \item{home_team}
 #' \item{posteam}
+#' \item{location (optional: 'Neutral' for a neutral site game, in which both teams are treated as away teams)}
 #' \item{roof (coded as 'outdoors', 'dome', or 'open'/'closed'/NA (retractable))}
 #' \item{half_seconds_remaining}
 #' \item{yardline_100}
@@ -31,53 +41,56 @@
 #' \item{opp_td_prob}{probability of next score opponent touchdown this half.}
 #' \item{fg_prob}{probability next score field goal this half.}
 #' \item{safety_prob}{probability next score safety this half.}
-#' \item{td_prob}{probability text score touchdown this half.}
+#' \item{td_prob}{probability next score touchdown this half.}
 #' }
 #' @export
 #' @examples
 #' \donttest{
 #' try({# to avoid CRAN test problems
-#' library(dplyr)
-#' data <- tibble::tibble(
-#' "season" = 1999:2019,
+#' data <- data.frame(
+#' "season" = 2001:2019,
 #' "home_team" = "SEA",
 #' "posteam" = "SEA",
 #' "roof" = "outdoors",
 #' "half_seconds_remaining" = 1800,
-#' "yardline_100" = c(rep(80, 17), rep(75, 4)),
+#' "yardline_100" = c(rep(80, 15), rep(75, 4)),
 #' "down" = 1,
 #' "ydstogo" = 10,
 #' "posteam_timeouts_remaining" = 3,
 #' "defteam_timeouts_remaining" = 3
 #' )
 #'
-#' nflfastR::calculate_expected_points(data) |>
-#'   dplyr::select(season, yardline_100, td_prob, ep)
+#' ep <- nflfastR::calculate_expected_points(data)
+#' ep[c("season", "yardline_100", "td_prob", "ep")]
 #' })
 #' }
 calculate_expected_points <- function(pbp_data) {
+  d <- as_pbp_dt(pbp_data)
   # drop existing values of ep and the probs before making new ones
-  pbp_data <- pbp_data |> dplyr::select(-dplyr::any_of(drop.cols))
-
-  suppressWarnings(
-    model_data <- pbp_data |>
-      make_model_mutations() |>
-      ep_model_select()
-  )
-
-  preds <- stats::predict(load_model("ep"), as.matrix(model_data))
-
-  # xgboost v3 returns a matrix of predictions instead of a vector as returned
-  # by xgboost v1.
-  if (is.vector(preds)) {
-    preds <- preds |>
-      matrix(ncol = 7, byrow = TRUE) |>
-      as.data.frame()
-  } else if (is.matrix(preds)) {
-    preds <- as.data.frame(preds)
+  drop <- intersect(drop.cols.ep, names(d))
+  if (length(drop) > 0) {
+    d[, (drop) := NULL]
   }
 
-  colnames(preds) <- c(
+  # a list of columns, so make_model_mutations() doesn't change d
+  model_data <- make_model_mutations(as.list(d))
+  # (neutral site games are treated as away games)
+  preds <- get_preds(model_data)
+
+  # The value of the possession that follows a score depends on the clock, the
+  # season (kickoff rules) and, in overtime, the rules (if the data has what
+  # is needed to tell overtime possessions apart: game_id, drive, qtr, and
+  # score_differential). See get_kickoff_values().
+  score_vals <- cbind(
+    get_kickoff_values(
+      model_data,
+      exact_w = ep_exact_w(preds$Safety, preds$Opp_Safety)
+    ),
+    ep_continue_factors(model_data)
+  ) |>
+    score_values(model_data$season)
+
+  prob_cols <- c(
     "td_prob",
     "opp_td_prob",
     "fg_prob",
@@ -86,23 +99,28 @@ calculate_expected_points <- function(pbp_data) {
     "opp_safety_prob",
     "no_score_prob"
   )
+  d[, (prob_cols) := as.list(preds)]
+  data.table::set(
+    d,
+    j = "ep",
+    value = ep_from_probs(
+      d$td_prob,
+      d$opp_td_prob,
+      d$fg_prob,
+      d$opp_fg_prob,
+      d$safety_prob,
+      d$opp_safety_prob,
+      score_vals
+    )
+  )
+  # the predictions in the first columns
+  data.table::setcolorder(d, c(prob_cols, "ep"))
 
-  preds <- preds |>
-    dplyr::mutate(
-      ep = (-3 * .data$opp_fg_prob) +
-        (-2 * .data$opp_safety_prob) +
-        (-7 * .data$opp_td_prob) +
-        (3 * .data$fg_prob) +
-        (2 * .data$safety_prob) +
-        (7 * .data$td_prob)
-    ) |>
-    dplyr::bind_cols(pbp_data)
-
-  return(preds)
+  as_input_type(d, pbp_data)
 }
 
 # helper column for ep calculator
-drop.cols <- c(
+drop.cols.ep <- c(
   "ep",
   "td_prob",
   "opp_td_prob",
@@ -142,6 +160,25 @@ drop.cols <- c(
 #' \item{posteam_timeouts_remaining}
 #' \item{defteam_timeouts_remaining}
 #' }
+#' Optional: season. `vegas_wp` can't be higher than the win probability after
+#' scoring a touchdown on the play (with more than 5 minutes left in the game).
+#' The season decides where the next possession starts after the kickoff. If it
+#' is missing, the current kickoff rules are assumed.
+#'
+#' Overtime: if `pbp_data` has a `qtr` column, rows with `qtr > 4` are valued
+#' with the rule aware overtime model that `build_nflfastR_pbp()` uses
+#' (`game_seconds_remaining` is then the time left in the overtime period).
+#' These rows also need:
+#' \itemize{
+#' \item{season (the overtime rules changed over time)}
+#' \item{ot_possession (1 for the first possession of overtime, 2 for the
+#' second and 3 for any later possession). If it is missing and `pbp_data` has
+#' `game_id` and `drive`, it is derived from the drives like in
+#' `build_nflfastR_pbp()`.}
+#' }
+#' and can have `season_type` (`"REG"` or `"POST"`, derived from `game_id` if
+#' missing, otherwise `"REG"`) and `roof` (for the field goal make probability).
+#' Overtime rows without a possession number get `NA`.
 #' @return The original pbp_data with the following columns appended to it:
 #' \describe{
 #' \item{wp}{win probability.}
@@ -151,8 +188,7 @@ drop.cols <- c(
 #' @examples
 #' \donttest{
 #' try({# to avoid CRAN test problems
-#' library(dplyr)
-#' data <- tibble::tibble(
+#' data <- data.frame(
 #' "receive_2h_ko" = 0,
 #' "home_team" = "SEA",
 #' "posteam" = "SEA",
@@ -167,44 +203,39 @@ drop.cols <- c(
 #' "defteam_timeouts_remaining" = 3
 #' )
 #'
-#' nflfastR::calculate_win_probability(data) |>
-#'   dplyr::select(spread_line, wp, vegas_wp)
+#' wp <- nflfastR::calculate_win_probability(data)
+#' wp[c("spread_line", "wp", "vegas_wp")]
 #' })
 #' }
 calculate_win_probability <- function(pbp_data) {
-  # drop existing values of ep and the probs before making new ones
-  pbp_data <- pbp_data |> dplyr::select(-dplyr::any_of(drop.cols.wp))
+  d <- as_pbp_dt(pbp_data)
+  # drop existing values of wp and vegas_wp before making new ones
+  drop <- intersect(drop.cols.wp, names(d))
+  if (length(drop) > 0) {
+    d[, (drop) := NULL]
+  }
 
-  suppressWarnings(
-    model_data <- pbp_data |>
-      dplyr::mutate(
-        home = dplyr::if_else(.data$posteam == .data$home_team, 1, 0),
-        posteam_spread = dplyr::if_else(
-          .data$home == 1,
-          .data$spread_line,
-          -1 * .data$spread_line
-        ),
-        elapsed_share = (3600 - .data$game_seconds_remaining) / 3600,
-        spread_time = .data$posteam_spread * exp(-4 * .data$elapsed_share),
-        Diff_Time_Ratio = .data$score_differential /
-          (exp(-4 * .data$elapsed_share))
-      )
+  # a list of columns, so the model columns aren't added to d
+  model_data <- as.list(d)
+  home <- as.numeric(d$posteam == d$home_team)
+  model_data[c("home", "posteam_spread", "Diff_Time_Ratio")] <- list(
+    home,
+    data.table::fifelse(home == 1, 1, -1) * d$spread_line,
+    d$score_differential / exp(-4 * (3600 - d$game_seconds_remaining) / 3600)
   )
 
-  wp <- get_preds_wp(model_data) |>
-    tibble::as_tibble() |>
-    dplyr::rename(wp = "value")
-  wp_spread <- get_preds_wp_spread(model_data) |>
-    tibble::as_tibble() |>
-    dplyr::rename(vegas_wp = "value")
+  wp <- get_preds_wp(model_data)
+  vegas_wp <- get_preds_wp_spread(model_data)
 
-  preds <- dplyr::bind_cols(
-    pbp_data,
-    wp,
-    wp_spread
-  )
+  # overtime has its own rule aware model
+  ot <- calculate_ot_win_probability(d, model_data)
+  if (!is.null(ot)) {
+    wp[ot$i] <- ot$wp
+    vegas_wp[ot$i] <- ot$vegas_wp
+  }
 
-  return(preds)
+  data.table::set(d, j = c("wp", "vegas_wp"), value = list(wp, vegas_wp))
+  as_input_type(d, pbp_data)
 }
 
 # helper column for wp calculator

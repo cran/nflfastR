@@ -8,6 +8,7 @@ build_nflfastR_pbp(
   game_ids,
   dir = getOption("nflfastR.raw_directory", default = NULL),
   ...,
+  add_xyac = TRUE,
   decode = TRUE,
   rules = TRUE
 )
@@ -21,6 +22,9 @@ where nflfastR searches for raw game play-by-play data.
 See \code{\link[=save_raw_pbp]{save_raw_pbp()}} for additional information.}
 
 \item{...}{Additional arguments passed to the scraping functions (for internal use)}
+
+\item{add_xyac}{If \code{TRUE}, the function \code{\link[=add_xyac]{add_xyac()}} will be executed. Set
+to \code{FALSE} to skip the xyac columns and save computation time.}
 
 \item{decode}{If \code{TRUE}, the function \code{\link[=decode_player_ids]{decode_player_ids()}} will be executed.}
 
@@ -46,9 +50,14 @@ Please see either the documentation of each function or
 to learn about the output.
 }
 \details{
-To load valid game_ids please use the package function \code{\link[=fast_scraper_schedules]{fast_scraper_schedules()}}.
+To load valid game_ids please use the function \code{\link[nflreadr:load_schedules]{nflreadr::load_schedules()}}.
 }
 \examples{
+\dontshow{
+# limit threads in R CMD check (CRAN notes CPU time > 2.5 x elapsed)
+old_dt_threads <- data.table::setDTthreads(2)
+xgboost::xgb.set.config(nthread = 2)
+}
 \donttest{
 # Build nflfastR pbp for the 2018 and 2019 Super Bowls
 try({# to avoid CRAN test problems
@@ -59,7 +68,7 @@ build_nflfastR_pbp(c("2018_21_NE_LA", "2019_21_SF_KC"))
 # output of `load_schedules` as input
 try({# to avoid CRAN test problems
 nflreadr::load_schedules(2025) |>
-  dplyr::slice_tail(n = 3) |>
+  subset(game_type \%in\% c("CON", "SB")) |>
   build_nflfastR_pbp()
 })
 
@@ -67,6 +76,9 @@ nflreadr::load_schedules(2025) |>
 # Close open connections for R CMD Check
 future::plan("sequential")
 }
+}
+\dontshow{
+data.table::setDTthreads(old_dt_threads)
 }
 }
 \seealso{

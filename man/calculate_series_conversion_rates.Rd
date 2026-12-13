@@ -79,15 +79,35 @@ nflverse play-by-play data along with other series results.
 The function automatically removes series that ended in a QB kneel down.
 }
 \examples{
+\dontshow{
+# limit threads in R CMD check (CRAN notes CPU time > 2.5 x elapsed)
+old_dt_threads <- data.table::setDTthreads(2)
+xgboost::xgb.set.config(nthread = 2)
+}
 \donttest{
 try({# to avoid CRAN test problems
   pbp <- nflfastR::load_pbp(2021)
 
   weekly <- calculate_series_conversion_rates(pbp, weekly = TRUE)
-  dplyr::glimpse(weekly)
+  str(
+    weekly,
+    list.len = ncol(weekly),
+    vec.len = 10,
+    give.attr = FALSE,
+    strict.width = "cut"
+  )
 
   overall <- calculate_series_conversion_rates(pbp, weekly = FALSE)
-  dplyr::glimpse(overall)
+  str(
+    overall,
+    list.len = ncol(overall),
+    vec.len = 10,
+    give.attr = FALSE,
+    strict.width = "cut"
+  )
 })
+}
+\dontshow{
+data.table::setDTthreads(old_dt_threads)
 }
 }

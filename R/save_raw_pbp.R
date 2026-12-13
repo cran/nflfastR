@@ -33,6 +33,11 @@
 #' @seealso [build_nflfastR_pbp()], [missing_raw_pbp()]
 #'
 #' @examples
+#' \dontshow{
+#' # limit threads in R CMD check (CRAN notes CPU time > 2.5 x elapsed)
+#' old_dt_threads <- data.table::setDTthreads(2)
+#' xgboost::xgb.set.config(nthread = 2)
+#' }
 #' \donttest{
 #' # CREATE LOCAL TEMP DIRECTORY
 #' local_dir <- tempdir()
@@ -42,6 +47,9 @@
 #'
 #' # REMOVE THE DIRECTORY
 #' unlink(file.path(local_dir, 2021))
+#' }
+#' \dontshow{
+#' data.table::setDTthreads(old_dt_threads)
 #' }
 save_raw_pbp <- function(
   game_ids,
@@ -73,8 +81,8 @@ save_raw_pbp <- function(
     seasons,
     paste0(game_ids, ".rds")
   )
-  dl <- curl::multi_download(to_load, save_to)
-  failed <- dl$status_code != 200
+  dl <- curl::multi_download(to_load, save_to, progress = is_verbose())
+  failed <- !dl$status_code %in% 200
   if (any(failed)) {
     cli::cli_alert_danger(
       "Failed to download: {.var {game_ids[failed]}}"
@@ -127,11 +135,10 @@ missing_raw_pbp <- function(
     unlist(use.names = FALSE) |>
     tools::file_path_sans_ext()
 
-  finished_games <- nflreadr::load_schedules(seasons = seasons) |>
-    dplyr::filter(!is.na(.data$result)) |>
-    dplyr::pull(.data$game_id)
+  schedule <- raw_pbp_load_schedules(seasons = seasons)
+  finished_games <- schedule$game_id[!is.na(schedule$result)]
 
-  local_missing_games <- finished_games[!finished_games %in% local_games]
+  local_missing_games <- finished_games[!finished_games %chin% local_games]
 
   if (length(local_missing_games) == 0) {
     cli::cli_alert_success("No missing games!")
@@ -150,33 +157,17 @@ missing_raw_pbp <- function(
   local_missing_games
 }
 
+# Mockable wrapper for tests
+raw_pbp_load_schedules <- function(seasons) {
+  nflreadr::load_schedules(seasons = seasons)
+}
 
 verify_game_ids <- function(game_ids) {
-  # game_ids <- c(
-  #   "2021_02_LAC_KC",
-  #   "Hello World",
-  #   "2028_01_LAC_JAX",
-  #   "2022_27_LAC_BUF",
-  #   "2021_02_LAC_KAC"
-  # )
-  season_check <- substr(game_ids, 1, 4) %in%
-    seq.int(1999, as.integer(format(Sys.Date(), "%Y")) + 1, 1)
-  week_check <- as.integer(substr(game_ids, 6, 7)) %in% seq_len(22)
-  team_name_check <-
-    vapply(
-      stringr::str_extract_all(game_ids, "(?<=_)[:upper:]{2,3}"),
-      function(t) {
-        all(
-          t %in% c(nflfastR::teams_colors_logos$team_abbr, "OAK", "SD", "STL")
-        )
-      },
-      FUN.VALUE = logical(1L)
-    )
-  combined_check <- season_check & week_check & team_name_check
-
-  if (any(combined_check == FALSE)) {
+  valid <- is_valid_game_id(game_ids)
+  if (!all(valid)) {
+    invalid <- game_ids[!valid]
     cli::cli_abort(
-      "The game IDs {.val {game_ids[!combined_check]}} seem to be invalid!"
+      "{cli::qty(invalid)}The game ID{?s} {.val {invalid}} seem{?s/} to be invalid!"
     )
   }
 

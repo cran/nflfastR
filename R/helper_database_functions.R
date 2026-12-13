@@ -1,10 +1,9 @@
-################################################################################
-# Author: Sebastian Carl
-# Purpose: Create and update database with nflfastR pbp data
-# Code Style Guide: styler::tidyverse_style()
-################################################################################
-
 #' Update or Create a nflfastR Play-by-Play Database
+#'
+#' @description
+#' `r lifecycle::badge("deprecated")`
+#'
+#' This function is deprecated. Please use [update_pbp_db()] instead.
 #'
 #' `update_db` updates or creates a database with `nflfastR`
 #' play by play data of all completed games since 1999.
@@ -43,6 +42,8 @@
 #' of or the complete play by play data table within the database (please see details for further information)
 #' @param db_connection A `DBIConnection` object, as returned by
 #' [DBI::dbConnect()] (please see details for further information)
+#' @return Nothing, called for its side effect of updating the database.
+#' @keywords internal
 #' @export
 update_db <- function(
   dbdir = getOption("nflfastR.dbdirectory", default = "."),
@@ -51,33 +52,35 @@ update_db <- function(
   force_rebuild = FALSE,
   db_connection = NULL
 ) {
-  rule_header("Update nflfastR Play-by-Play Database")
+  lifecycle::deprecate_warn("7.0.0", "update_db()", "update_pbp_db()")
+
+  print_rule("Update nflfastR Play-by-Play Database", version = TRUE)
 
   if (
-    !is_installed("DBI") |
-      !is_installed("purrr") |
-      (!is_installed("RSQLite") & is.null(db_connection))
+    !rlang::is_installed("DBI") |
+      (!rlang::is_installed("RSQLite") & is.null(db_connection))
   ) {
     cli::cli_abort(
-      "{my_time()} | Packages {.pkg DBI}, {.pkg RSQLite} and {.pkg purrr} required for database communication. Please install them."
+      "Packages {.pkg DBI} and {.pkg RSQLite} required for database communication. Please install them."
     )
   }
 
   if (any(force_rebuild == "NEW")) {
     cli::cli_abort(
-      "{my_time()} | The argument {.arg force_rebuild = NEW} is only for internal usage!"
+      "The argument {.arg force_rebuild = NEW} is only for internal usage!"
     )
   }
 
   if (!(is.logical(force_rebuild) | is.numeric(force_rebuild))) {
     cli::cli_abort(
-      "{my_time()} | The argument {.arg force_rebuild} has to be either logical or numeric!"
+      "The argument {.arg force_rebuild} has to be either logical or numeric!"
     )
   }
 
   if (!dir.exists(dbdir) & is.null(db_connection)) {
-    cli::cli_alert_danger(
-      "{my_time()} | Directory {.file {dbdir}} doesn't exist yet. Try creating..."
+    cli_message(
+      "Directory {.file {dbdir}} doesn't exist yet. Try creating...",
+      .cli_fct = cli::cli_alert_danger
     )
     dir.create(dbdir)
   }
@@ -98,17 +101,11 @@ update_db <- function(
   }
 
   # get completed games using Lee's file (thanks Lee!)
-  user_message("Checking for missing completed games...", "todo")
-  completed_games <- nflreadr::load_schedules() |>
-    # completed games since 1999, excluding the broken games
-    dplyr::filter(
-      .data$season >= 1999,
-      !is.na(.data$result),
-      !.data$game_id %in%
-        c("1999_01_BAL_STL", "2000_06_BUF_MIA", "2000_03_SD_KC")
-    ) |>
-    dplyr::arrange(.data$gameday) |>
-    dplyr::pull(.data$game_id)
+  cli_message("Checking for missing completed games...", .cli_fct = cli::cli_ul)
+  # completed games since 1999, excluding the broken games
+  completed_games <- data.table::setDT(load_schedules())[
+    season >= 1999 & !is.na(result) & !game_id %chin% missing_raw_games
+  ][order(gameday), game_id]
 
   # function below
   missing <- get_missing_games(completed_games, connection, tblname)
@@ -120,7 +117,7 @@ update_db <- function(
       tblname,
       connection,
       show_message = FALSE,
-      rebuild = as.numeric(unique(stringr::str_sub(missing, 1, 4)))
+      rebuild = as.numeric(unique(stringi::stri_sub(missing, 1, 4)))
     )
     missing <- get_missing_games(completed_games, connection, tblname)
   }
@@ -130,12 +127,12 @@ update_db <- function(
     new_pbp <- build_nflfastR_pbp(missing, rules = FALSE)
 
     if (nrow(new_pbp) == 0) {
-      user_message(
+      cli_message(
         "Raw data of new games are not yet ready. Please try again in about 10 minutes.",
-        "oops"
+        .cli_fct = cli::cli_alert_danger
       )
     } else {
-      user_message("Appending new data to database...", "todo")
+      cli_message("Appending new data to database...", .cli_fct = cli::cli_ul)
       DBI::dbWriteTable(connection, tblname, new_pbp, append = TRUE)
     }
   }
@@ -150,14 +147,12 @@ update_db <- function(
     )
   )
 
-  message_completed("Database update completed", in_builder = TRUE)
-  cli::cli_alert_info(
-    "{my_time()} | Path to your db: {.file {DBI::dbGetInfo(connection)$dbname}}"
-  )
+  cli_message("Database update completed", .cli_fct = cli::cli_alert_success)
+  cli_message("Path to your db: {.file {DBI::dbGetInfo(connection)$dbname}}")
   if (is.null(db_connection)) {
     DBI::dbDisconnect(connection)
   }
-  rule_footer("DONE")
+  print_rule("DONE")
 }
 
 # this is a helper function to build nflfastR database from Scratch
@@ -167,32 +162,32 @@ build_db <- function(
   rebuild = FALSE,
   show_message = TRUE
 ) {
-  valid_seasons <- nflreadr::load_schedules() |>
-    dplyr::filter(.data$season >= 1999 & !is.na(.data$result)) |>
-    dplyr::group_by(.data$season) |>
-    dplyr::summarise() |>
-    dplyr::ungroup()
+  valid_seasons <- data.table::setDT(load_schedules())[
+    season >= 1999 & !is.na(result),
+    sort(unique(season))
+  ]
 
   if (all(rebuild == TRUE)) {
-    cli::cli_ul(
-      "{my_time()} | Purging the complete data table {.val {tblname}}
-                in your connected database..."
+    cli_message(
+      "Purging the complete data table {.val {tblname}}
+                in your connected database...",
+      .cli_fct = cli::cli_ul
     )
     DBI::dbRemoveTable(db_conn, tblname)
-    seasons <- valid_seasons |> dplyr::pull("season")
-    cli::cli_ul(
-      "{my_time()} | Starting download of {length(seasons)} seasons
-                between {min(seasons)} and {max(seasons)}..."
+    seasons <- valid_seasons
+    cli_message(
+      "Starting download of {length(seasons)} seasons
+                between {min(seasons)} and {max(seasons)}...",
+      .cli_fct = cli::cli_ul
     )
-  } else if (is.numeric(rebuild) & all(rebuild %in% valid_seasons$season)) {
-    # s <- glue::glue_collapse(rebuild, sep = ", ", last = ", and ")
-    # string <- stringr::str_c(stringr::str_sub(s, 1, 11), "...", stringr::str_sub(s, -16, -1))
+  } else if (is.numeric(rebuild) & all(rebuild %in% valid_seasons)) {
     if (show_message) {
-      cli::cli_ul(
-        "{my_time()} | Purging
+      cli_message(
+        "Purging
                                   {cli::qty(length(rebuild))}season{?s} {rebuild}
                                   from the data table {.val {tblname}} in your
-                                  connected database..."
+                                  connected database...",
+        .cli_fct = cli::cli_ul
       )
     }
     DBI::dbExecute(
@@ -203,28 +198,29 @@ build_db <- function(
         .con = db_conn
       )
     )
-    seasons <- valid_seasons |>
-      dplyr::filter(.data$season %in% rebuild) |>
-      dplyr::pull("season")
-    cli::cli_ul(
-      "{my_time()} | Starting download of the {length(rebuild)}
-                season{?s} {rebuild}"
+    seasons <- valid_seasons[valid_seasons %in% rebuild]
+    cli_message(
+      "Starting download of the {length(rebuild)}
+                season{?s} {rebuild}",
+      .cli_fct = cli::cli_ul
     )
   } else if (all(rebuild == "NEW")) {
-    cli::cli_alert_info(
-      "{my_time()} | Can't find the data table {.val {tblname}}
+    cli_message(
+      "Can't find the data table {.val {tblname}}
                         in your database. Will load the play by play data from
                         scratch."
     )
-    seasons <- valid_seasons |> dplyr::pull("season")
-    cli::cli_ul(
-      "{my_time()} | Starting download of {length(seasons)} seasons
-                between {min(seasons)} and {max(seasons)}..."
+    seasons <- valid_seasons
+    cli_message(
+      "Starting download of {length(seasons)} seasons
+                between {min(seasons)} and {max(seasons)}...",
+      .cli_fct = cli::cli_ul
     )
   } else {
     seasons <- NULL
-    cli::cli_alert_danger(
-      "{my_time()} | At least one invalid value passed to argument {.arg force_rebuild}. Please try again with valid input."
+    cli_message(
+      "At least one invalid value passed to argument {.arg force_rebuild}. Please try again with valid input.",
+      .cli_fct = cli::cli_alert_danger
     )
   }
 
@@ -237,19 +233,21 @@ build_db <- function(
 # this is a helper function to check a list of completed games
 # against the games that exist in a database connection
 get_missing_games <- function(completed_games, dbConnection, tablename) {
-  db_ids <- dplyr::tbl(dbConnection, tablename) |>
-    dplyr::select("game_id") |>
-    dplyr::filter(.data$game_id != "9999_99_DEF_TYP") |>
-    dplyr::distinct() |>
-    dplyr::collect() |>
-    dplyr::pull("game_id")
+  db_ids <- DBI::dbGetQuery(
+    dbConnection,
+    glue::glue_sql(
+      "SELECT DISTINCT game_id FROM {`tablename`} WHERE game_id != {dummy}",
+      dummy = "9999_99_DEF_TYP",
+      .con = dbConnection
+    )
+  )[["game_id"]]
 
   need_scrape <- completed_games[
-    !completed_games %in% c(db_ids, "9999_99_DEF_TYP")
+    !completed_games %chin% c(db_ids, "9999_99_DEF_TYP")
   ]
 
-  cli::cli_alert_info(
-    "{my_time()} | You have {length(db_ids)} game{?s} and are missing {length(need_scrape)}."
+  cli_message(
+    "You have {length(db_ids)} game{?s} and are missing {length(need_scrape)}."
   )
   return(need_scrape)
 }

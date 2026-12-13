@@ -389,11 +389,15 @@ information to the output of this function, it is recommended to use
 \code{\link{build_nflfastR_pbp}} instead.
 }
 \details{
-To load valid game_ids please use the package function
-\code{\link{fast_scraper_schedules}} (the function can directly handle the
-output of that function)
+To load valid game_ids please use \code{\link[nflreadr:load_schedules]{nflreadr::load_schedules()}}
+(the function can directly handle the output of that function).
 }
 \examples{
+\dontshow{
+# limit threads in R CMD check (CRAN notes CPU time > 2.5 x elapsed)
+old_dt_threads <- data.table::setDTthreads(2)
+xgboost::xgb.set.config(nthread = 2)
+}
 \donttest{
 # Get pbp data for two games
 try({# to avoid CRAN test problems
@@ -402,11 +406,10 @@ fast_scraper(c("2019_01_GB_CHI", "2013_21_SEA_DEN"))
 
 
 # It is also possible to directly use the
-# output of `fast_scraper_schedules` as input
+# output of `nflreadr::load_schedules()` as input
 try({# to avoid CRAN test problems
-library(dplyr, warn.conflicts = FALSE)
-fast_scraper_schedules(2020) |>
-  slice_tail(n = 3) |>
+nflreadr::load_schedules(2020) |>
+  subset(game_type \%in\% c("CON", "SB")) |>
   fast_scraper()
 })
 
@@ -414,6 +417,9 @@ fast_scraper_schedules(2020) |>
 # Close open connections for R CMD Check
 future::plan("sequential")
 }
+}
+\dontshow{
+data.table::setDTthreads(old_dt_threads)
 }
 }
 \seealso{
